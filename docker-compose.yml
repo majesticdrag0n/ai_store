@@ -147,6 +147,9 @@ services:
       - PRODUCT_SERVICE_URL=http://product-service:3002
       - ORDER_SERVICE_URL=http://order-service:3003
       - AI_SERVICE_URL=http://ai-service:3005
+      - AUTO_SIM_ENABLED=true
+      - AUTO_SIM_DELAY_MS=30000
+      - AUTO_SIM_STARTUP_DELAY_MS=15000
     depends_on:
       postgres:
         condition: service_healthy

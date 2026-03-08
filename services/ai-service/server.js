@@ -62,6 +62,90 @@ app.post('/generate/review', async (req, res) => {
     }
 });
 
+// Generate an AI decision for a customer agent
+app.post('/generate/decision', async (req, res) => {
+    try {
+        const { customer, products, purchaseHistory } = req.body;
+
+        if (!customer || !products || products.length === 0) {
+            return res.status(400).json({ error: 'customer and products are required' });
+        }
+
+        const boughtNames = (purchaseHistory || []).map(p => p.name).join(', ') || 'nothing yet';
+        const productList = products.slice(0, 15).map(p =>
+            `  - ID:${p.id} "${p.name}" ($${p.price}, ${p.category}, rating:${p.rating}, stock:${p.stock})`
+        ).join('\n');
+
+        const prompt = `You are ${customer.name}, aged ${customer.age || '??'}, from ${customer.city || 'unknown city'}.
+Your personality: ${customer.personality || 'curious shopper'}
+Your interests: ${(customer.interests || []).join(', ') || 'general'}
+You have already bought: ${boughtNames}
+
+Here are the products available in the store today:
+${productList}
+
+Based on your personality and interests, decide what you would do RIGHT NOW. Pick ONE action:
+1. "buy" — purchase a product that genuinely interests you (pick product_id and quantity 1-3)
+2. "review" — write a review for a product you already bought (pick product_id, rating 1-5, and a short comment)
+3. "browse" — just look around and leave without doing anything
+
+Return ONLY valid JSON with one of these structures, no other text:
+For buy: {"action":"buy","product_id":5,"quantity":1,"reason":"short reason"}
+For review: {"action":"review","product_id":3,"rating":4,"comment":"short review comment","reason":"short reason"}
+For browse: {"action":"browse","reason":"short reason"}`;
+
+        const result = await ollamaService.generate(prompt);
+
+        // Validate the response has required fields
+        if (result && result.action && ['buy', 'review', 'browse'].includes(result.action)) {
+            res.json({ success: true, data: result });
+        } else {
+            // AI returned something unexpected, use fallback
+            const fallback = generateFallbackDecision(customer, products, purchaseHistory);
+            res.json({ success: true, data: fallback, fallback: true });
+        }
+    } catch (err) {
+        console.error('Error generating decision:', err.message);
+        const { customer, products, purchaseHistory } = req.body;
+        const fallback = generateFallbackDecision(customer || {}, products || [], purchaseHistory || []);
+        res.json({ success: true, data: fallback, fallback: true });
+    }
+});
+
+// Fallback decision generator when Ollama is unavailable
+function generateFallbackDecision(customer, products, purchaseHistory) {
+    const rand = Math.random();
+    const interests = (customer.interests || []).map(i => i.toLowerCase());
+
+    if (rand < 0.5 && products.length > 0) {
+        // 50% chance to buy — prefer products matching interests
+        let matchedProducts = products.filter(p =>
+            interests.some(i => (p.category || '').toLowerCase().includes(i) || (p.name || '').toLowerCase().includes(i))
+        );
+        const pool = matchedProducts.length > 0 ? matchedProducts : products;
+        const product = pool[Math.floor(Math.random() * pool.length)];
+        return {
+            action: 'buy',
+            product_id: product.id,
+            quantity: Math.floor(Math.random() * 2) + 1,
+            reason: `Looked interesting based on my interests in ${interests.join(', ') || 'general shopping'}`,
+        };
+    } else if (rand < 0.8 && purchaseHistory && purchaseHistory.length > 0) {
+        // 30% chance to review a product they already bought
+        const bought = purchaseHistory[Math.floor(Math.random() * purchaseHistory.length)];
+        return {
+            action: 'review',
+            product_id: bought.product_id || bought.id,
+            rating: Math.floor(Math.random() * 3) + 3,
+            comment: 'Really enjoyed this product! Good quality and fast delivery.',
+            reason: 'Wanted to share my experience',
+        };
+    } else {
+        // 20% chance to browse
+        return { action: 'browse', reason: 'Nothing caught my eye today' };
+    }
+}
+
 // Fallback generators
 function generateFallbackCustomer() {
     const names = ['Alice Johnson', 'Bob Smith', 'Carla Diaz', 'David Kim', 'Emma Wilson', 'Frank Chen', 'Grace Lee', 'Henry Brown'];
