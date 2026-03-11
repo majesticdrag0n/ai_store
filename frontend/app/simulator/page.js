@@ -32,8 +32,8 @@ export default function SimulatorPage() {
 
     function getNumericParams() {
         return {
-            customers: parseInt(params.customers) || 1,
-            products: parseInt(params.products) || 1,
+            customers: parseInt(params.customers) || 0,
+            products: parseInt(params.products) || 0,
         };
     }
 

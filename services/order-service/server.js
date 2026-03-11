@@ -33,8 +33,7 @@ app.post('/orders', async (req, res) => {
         if (product.stock < quantity) return res.status(400).json({ error: 'Insufficient stock' });
 
         const total_price = (parseFloat(product.price) * quantity).toFixed(2);
-        const statuses = ['pending', 'processing', 'shipped', 'delivered'];
-        const status = statuses[Math.floor(Math.random() * statuses.length)];
+        const status = 'pending'; // Always start as pending
 
         const result = await query(
             `INSERT INTO orders (customer_id, product_id, quantity, total_price, status) VALUES ($1, $2, $3, $4, $5) RETURNING *`,
@@ -103,6 +102,31 @@ app.get('/orders/:id', async (req, res) => {
         res.json({ success: true, data: result.rows[0] });
     } catch (err) {
         res.status(500).json({ error: 'Failed to get order' });
+    }
+});
+
+// Update order status
+app.put('/orders/:id/status', async (req, res) => {
+    try {
+        const { status } = req.body;
+        const validStatuses = ['pending', 'processing', 'packaging', 'shipped', 'warehouse', 'delivered'];
+        
+        if (!validStatuses.includes(status)) {
+            return res.status(400).json({ error: `Invalid status. Must be one of: ${validStatuses.join(', ')}` });
+        }
+
+        const result = await query(
+            'UPDATE orders SET status = $1 WHERE id = $2 RETURNING *',
+            [status, req.params.id]
+        );
+
+        if (result.rows.length === 0) return res.status(404).json({ error: 'Order not found' });
+        
+        await invalidateCache('orders:*');
+        res.json({ success: true, data: result.rows[0] });
+    } catch (err) {
+        console.error('Error updating order status:', err.message);
+        res.status(500).json({ error: 'Failed to update order status' });
     }
 });
 

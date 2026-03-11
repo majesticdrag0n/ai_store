@@ -23,7 +23,7 @@ let simulation = {
 // --- Auto-sim state ---
 let autoSim = {
     running: false,
-    stats: { totalActions: 0, buys: 0, reviews: 0, browses: 0 },
+    stats: { totalActions: 0, buys: 0, reviews: 0, browses: 0, fulfillments: 0 },
     lastAction: null,
     logs: [],
     cachedCustomers: [],
@@ -45,7 +45,11 @@ app.get('/simulator/events', (req, res) => {
         'Access-Control-Allow-Origin': '*',
     });
 
-    res.write(`data: ${JSON.stringify({ type: 'connected', simulation, autoSim: { running: autoSim.running, stats: autoSim.stats } })}\n\n`);
+    res.write(`data: ${JSON.stringify({ 
+        type: 'connected', 
+        simulation: { running: simulation.running, progress: simulation.progress, results: simulation.results }, 
+        autoSim: { running: autoSim.running, stats: autoSim.stats } 
+    })}\n\n`);
     simulation.clients.push(res);
 
     req.on('close', () => {
@@ -108,43 +112,47 @@ app.get('/simulator/status', (req, res) => {
 async function runManualSimulation(numCustomers, numProducts) {
     try {
         // Phase 1: Generate customers
-        updateProgress('customers', 0, numCustomers, 'Generating customers...');
-        for (let i = 0; i < numCustomers && simulation.running; i++) {
-            try {
-                const response = await fetch(`${SERVICES.CUSTOMER}/customers/generate`, { method: 'POST' });
-                const data = await response.json();
-                if (data.success && data.data?.id) {
-                    simulation.results.customers++;
+        if (numCustomers > 0) {
+            updateProgress('customers', 0, numCustomers, 'Generating customers...');
+            for (let i = 0; i < numCustomers && simulation.running; i++) {
+                try {
+                    const response = await fetch(`${SERVICES.CUSTOMER}/customers/generate`, { method: 'POST' });
+                    const data = await response.json();
+                    if (data.success && data.data?.id) {
+                        simulation.results.customers++;
+                    }
+                } catch (err) {
+                    console.error(`Customer generation ${i} failed:`, err.message);
                 }
-            } catch (err) {
-                console.error(`Customer generation ${i} failed:`, err.message);
+                updateProgress('customers', i + 1, numCustomers, `Generated customer ${i + 1}/${numCustomers}`);
+                await delay(2000);
             }
-            updateProgress('customers', i + 1, numCustomers, `Generated customer ${i + 1}/${numCustomers}`);
-            await delay(200);
         }
 
         if (!simulation.running) return;
 
         // Phase 2: Generate products
-        updateProgress('products', 0, numProducts, 'Generating products...');
-        const categories = ['Electronics', 'Fashion', 'Home', 'Food', 'Health', 'Sports', 'Books'];
-        for (let i = 0; i < numProducts && simulation.running; i++) {
-            try {
-                const category = categories[Math.floor(Math.random() * categories.length)];
-                const response = await fetch(`${SERVICES.PRODUCT}/products/generate`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ category }),
-                });
-                const data = await response.json();
-                if (data.success && data.data?.id) {
-                    simulation.results.products++;
+        if (numProducts > 0) {
+            updateProgress('products', 0, numProducts, 'Generating products...');
+            const categories = ['Electronics', 'Fashion', 'Home', 'Food', 'Health', 'Sports', 'Books'];
+            for (let i = 0; i < numProducts && simulation.running; i++) {
+                try {
+                    const category = categories[Math.floor(Math.random() * categories.length)];
+                    const response = await fetch(`${SERVICES.PRODUCT}/products/generate`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ category }),
+                    });
+                    const data = await response.json();
+                    if (data.success && data.data?.id) {
+                        simulation.results.products++;
+                    }
+                } catch (err) {
+                    console.error(`Product generation ${i} failed:`, err.message);
                 }
-            } catch (err) {
-                console.error(`Product generation ${i} failed:`, err.message);
+                updateProgress('products', i + 1, numProducts, `Generated product ${i + 1}/${numProducts}`);
+                await delay(2000);
             }
-            updateProgress('products', i + 1, numProducts, `Generated product ${i + 1}/${numProducts}`);
-            await delay(200);
         }
 
         simulation.running = false;
@@ -245,7 +253,12 @@ async function runAutoSimLoop() {
             addAutoLog('⏳ Waiting for customers and products to be created...');
             broadcast({ type: 'auto-sim', event: 'waiting', stats: autoSim.stats });
         } else {
-            await runSingleAgentTick();
+            // Pick whether to do a customer action or an order fulfillment step
+            if (Math.random() < 0.7) {
+                await runSingleAgentTick();
+            } else {
+                await runFulfillmentTick();
+            }
         }
 
     } catch (err) {
@@ -255,6 +268,7 @@ async function runAutoSimLoop() {
 
     // Schedule next tick
     if (autoSim.running) {
+        if (autoSimTimer) clearTimeout(autoSimTimer);
         autoSimTimer = setTimeout(runAutoSimLoop, AUTO_SIM_DELAY_MS);
     }
 }
@@ -365,6 +379,57 @@ async function executeReview(customer, decision) {
         addAutoLog(`⭐ ${customer.name} reviewed "${productName}" (${decision.rating || 4}/5) — "${decision.comment || ''}"`);
     } catch (err) {
         addAutoLog(`⚠️ ${customer.name} review failed: ${err.message}`);
+    }
+}
+
+async function runFulfillmentTick() {
+    try {
+        // Find orders that are not delivered yet
+        const pendingOrdersRes = await query(
+            "SELECT o.id, o.status, c.name as customer_name, p.name as product_name FROM orders o JOIN customers c ON o.customer_id = c.id JOIN products p ON o.product_id = p.id WHERE o.status != 'delivered' ORDER BY random() LIMIT 1"
+        );
+
+        if (pendingOrdersRes.rows.length === 0) return; // Nothing to fulfill
+        
+        const order = pendingOrdersRes.rows[0];
+        const statusFlow = ['pending', 'processing', 'packaging', 'shipped', 'warehouse', 'delivered'];
+        
+        const currentIndex = statusFlow.indexOf(order.status);
+        if (currentIndex === -1 || currentIndex === statusFlow.length - 1) return;
+
+        const nextStatus = statusFlow[currentIndex + 1];
+
+        // Update the order via the new endpoint we just created
+        const res = await fetch(`${SERVICES.ORDER}/orders/${order.id}/status`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ status: nextStatus }),
+        });
+
+        if (res.ok) {
+            autoSim.stats.fulfillments = (autoSim.stats.fulfillments || 0) + 1;
+            autoSim.stats.totalActions++;
+            
+            let emoji = '📦';
+            if (nextStatus === 'processing') emoji = '⚙️';
+            if (nextStatus === 'packaging') emoji = '🎁';
+            if (nextStatus === 'shipped') emoji = '🚚';
+            if (nextStatus === 'warehouse') emoji = '🏢';
+            if (nextStatus === 'delivered') emoji = '✅';
+
+            const logMsg = `${emoji} Order for ${order.customer_name} ("${order.product_name}") is now ${nextStatus.toUpperCase()}`;
+            addAutoLog(logMsg);
+            
+            autoSim.lastAction = { customer: 'System Log', decision: { action: 'fulfillment', reason: logMsg }, timestamp: new Date().toISOString() };
+            broadcast({
+                type: 'auto-sim',
+                event: 'action',
+                action: autoSim.lastAction,
+                stats: autoSim.stats,
+            });
+        }
+    } catch (err) {
+        console.error('Fulfillment error:', err.message);
     }
 }
 
